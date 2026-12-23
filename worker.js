@@ -22,7 +22,7 @@ const confPage = (host) => {
     encryption: 'none', security: 'tls', sni: host, fp: 'chrome', alpn: 'h2',
     type: 'grpc', serviceName: SERVICE_NAME, mode: 'gun', authority: host,
   });
-  const link = `vless://${UUID}@${host}:443?${query}#${host}`.replace(/&/g, '&amp;');
+  const link = `vless://${UUID}@${host}:443?${query}#Worker-gRPC`.replace(/&/g, '&amp;');
   return `<!DOCTYPE html>
 <html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>کانفیگ</title>
 <style>:root{color-scheme:light dark}body{max-width:35em;margin:2em auto;padding:0 1em;font-family:Tahoma,sans-serif}textarea{box-sizing:border-box;width:100%;direction:ltr}button{padding:.6em 1.5em;font:inherit}</style>
