@@ -2,8 +2,8 @@ import { connect } from 'cloudflare:sockets';
 
 const UUID = '00000000-0000-4000-8000-000000000000';
 const SERVICE_NAME = 'grpc';
-const TARGET_HOST = '8.221.126.227';
-const TARGET_PORT = 443;
+const TARGET_HOST = 'proxyip.fxxk.dedyn.io';
+const TARGET_PORT = 0;
 const CONNECT_TIMEOUT_MS = 5000;
 const MAX_REPLAY = 1 << 16;
 const MAX_FRAME = 1 << 20;
