@@ -7,6 +7,7 @@ const TARGET_PORT = 0;
 const CONNECT_TIMEOUT_MS = 5000;
 const MAX_REPLAY = 1 << 16;
 const MAX_FRAME = 1 << 20;
+const READ_SIZE = 1 << 16;
 
 const NGINX_HTML = `<!DOCTYPE html>
 <html><head><title>Welcome to nginx!</title>
@@ -46,26 +47,31 @@ document.getElementById('copy').onclick = async () => {
 
 const USER_ID = Uint8Array.from(UUID.replace(/-/g, '').match(/../g), (h) => parseInt(h, 16));
 const PATHS = new Set([`/${SERVICE_NAME}/Tun`, `/${SERVICE_NAME}/TunMulti`]);
+const HTML_TYPE = 'text/html; charset=utf-8';
 const decoder = new TextDecoder();
 const encoder = new TextEncoder();
 
-const concat = (a, b) => {
-  const out = new Uint8Array(a.length + b.length);
-  out.set(a);
-  out.set(b, a.length);
+const concat = (parts, size) => {
+  const out = new Uint8Array(size);
+  let offset = 0;
+  for (const part of parts) {
+    out.set(part, offset);
+    offset += part.length;
+  }
   return out;
 };
 
-const encodeFrame = (data) => {
-  const length = [];
-  let v = data.length;
-  while (v >= 128) { length.push((v & 127) | 128); v >>>= 7; }
-  length.push(v);
-  const out = new Uint8Array(6 + length.length + data.length);
-  new DataView(out.buffer).setUint32(1, 1 + length.length + data.length);
+const encodeFrame = (data, pad) => {
+  const size = data.length + pad;
+  let n = 1;
+  for (let v = size; v >= 128; v >>>= 7) n++;
+  const out = new Uint8Array(6 + n + size);
+  new DataView(out.buffer).setUint32(1, 1 + n + size);
   out[5] = 10;
-  out.set(length, 6);
-  out.set(data, 6 + length.length);
+  let i = 6, v = size;
+  for (; v >= 128; v >>>= 7) out[i++] = v | 128;
+  out[i++] = v;
+  out.set(data, i + pad);
   return out;
 };
 
@@ -157,25 +163,30 @@ const tunnel = async (request, writable, isWeb) => {
 
   const write = (chunk) => writer.write(chunk).catch(() => {});
 
-  const send = async (chunk) => {
+  const send = (chunk) => {
     if (replay) {
       replay.push(chunk);
       replaySize += chunk.length;
       if (replaySize > MAX_REPLAY) replay = null;
     }
-    await write(chunk);
+    return write(chunk);
   };
 
   const pipeDown = async (port) => {
-    let head = Uint8Array.of(0, 0);
+    let pad = 2;
+    let view = new Uint8Array(READ_SIZE);
     for (;;) {
       let gotData = false;
       try {
-        for await (const chunk of socket.readable) {
+        const source = socket.readable.getReader({ mode: 'byob' });
+        for (;;) {
+          const { done, value } = await source.read(view);
+          if (done) break;
           gotData = true;
           replay = null;
-          await out.write(encodeFrame(head ? concat(head, chunk) : chunk));
-          head = null;
+          await out.write(encodeFrame(value, pad));
+          pad = 0;
+          view = new Uint8Array(value.buffer);
         }
       } catch {}
       if (gotData || closed || !replay || !TARGET_HOST) break;
@@ -190,6 +201,7 @@ const tunnel = async (request, writable, isWeb) => {
         retried = true;
       });
       if (!retried) break;
+      view = new Uint8Array(READ_SIZE);
     }
     await shutdown();
   };
@@ -209,27 +221,41 @@ const tunnel = async (request, writable, isWeb) => {
     downlink = pipeDown(h.port).catch(fail);
   };
 
+  const forward = (data) => {
+    if (!replay) return write(data);
+    return enqueue(() => {
+      if (closed) return;
+      return writer ? send(data) : start(data);
+    });
+  };
+
   try {
-    let buf = new Uint8Array(0);
+    const parts = [];
+    let size = 0, need = 5;
     while (!closed) {
       const { done, value } = await reader.read();
       if (done) break;
-      buf = buf.length ? concat(buf, value) : value;
+      parts.push(value);
+      size += value.length;
+      if (size < need) continue;
+      const buf = parts.length === 1 ? value : concat(parts, size);
+      const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
       let off = 0;
-      while (buf.length - off >= 5) {
+      need = 5;
+      while (size - off >= 5) {
         if (buf[off] !== 0) throw new Error('compressed');
-        const len = new DataView(buf.buffer, buf.byteOffset + off + 1, 4).getUint32(0);
+        const len = view.getUint32(off + 1);
         if (len > MAX_FRAME) throw new Error('frame too large');
-        if (buf.length - off < 5 + len) break;
-        for (const data of decodeMessage(buf.subarray(off + 5, off + 5 + len))) {
-          await enqueue(() => {
-            if (closed) return;
-            return writer ? send(data) : start(data);
-          });
+        if (size - off < 5 + len) {
+          need = 5 + len;
+          break;
         }
+        for (const data of decodeMessage(buf.subarray(off + 5, off + 5 + len))) await forward(data);
         off += 5 + len;
       }
-      buf = buf.subarray(off);
+      parts.length = 0;
+      size -= off;
+      if (size) parts.push(buf.subarray(off));
     }
     if (downlink) {
       await writer.close().catch(() => {});
@@ -245,19 +271,19 @@ const tunnel = async (request, writable, isWeb) => {
 export default {
   fetch(request, env, ctx) {
     const { pathname, hostname } = new URL(request.url);
-    if (request.method === 'GET' && pathname === '/') {
-      return new Response(NGINX_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
-    }
-    if (request.method === 'GET' && pathname === `/${UUID}`) {
-      return new Response(confPage(hostname), {
-        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
-      });
+    if (request.method === 'GET') {
+      if (pathname === '/') {
+        return new Response(NGINX_HTML, { headers: { 'content-type': HTML_TYPE, 'cache-control': 'public, max-age=86400' } });
+      }
+      if (pathname === `/${UUID}`) {
+        return new Response(confPage(hostname), { headers: { 'content-type': HTML_TYPE, 'cache-control': 'no-store' } });
+      }
     }
     const type = request.headers.get('content-type') || '';
     if (request.method !== 'POST' || !request.body || !type.startsWith('application/grpc') || !PATHS.has(pathname)) {
       return new Response(null, { status: 404 });
     }
-    const { readable, writable } = new TransformStream();
+    const { readable, writable } = new IdentityTransformStream();
     ctx.waitUntil(tunnel(request, writable, type.startsWith('application/grpc-web')));
     return new Response(readable, { headers: { 'content-type': type, 'cache-control': 'no-store' } });
   },
