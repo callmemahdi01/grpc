@@ -3,8 +3,9 @@ import { connect } from 'cloudflare:sockets';
 const UUID = '00000000-0000-4000-8000-000000000000';
 const SERVICE_NAME = 'grpc';
 const TARGET_HOST = 'proxyip.fxxk.dedyn.io';
-const TARGET_PORT = 0; // 0 = پورت درخواست کلاینت (برای اجبار 443 عدد 443 بگذارید)
+const TARGET_PORT = 0;
 const CONNECT_TIMEOUT_MS = 5000;
+const MAX_REPLAY = 1 << 16;
 const MAX_FRAME = 1 << 20;
 
 const NGINX_HTML = `<!DOCTYPE html>
@@ -19,6 +20,7 @@ Commercial support is available at <a href="http://nginx.com/">nginx.com</a>.</p
 const USER_ID = Uint8Array.from(UUID.replace(/-/g, '').match(/../g), (h) => parseInt(h, 16));
 const PATHS = new Set([`/${SERVICE_NAME}/Tun`, `/${SERVICE_NAME}/TunMulti`]);
 const decoder = new TextDecoder();
+const encoder = new TextEncoder();
 
 const concat = (a, b) => {
   const out = new Uint8Array(a.length + b.length);
@@ -28,19 +30,33 @@ const concat = (a, b) => {
 };
 
 const encodeFrame = (data) => {
-  const n = data.length;
-  let v = n, vl = 1;
-  while (v >= 128) { v >>>= 7; vl++; }
-  const out = new Uint8Array(6 + vl + n);
-  new DataView(out.buffer).setUint32(1, 1 + vl + n);
+  const length = [];
+  let v = data.length;
+  while (v >= 128) { length.push((v & 127) | 128); v >>>= 7; }
+  length.push(v);
+  const out = new Uint8Array(6 + length.length + data.length);
+  new DataView(out.buffer).setUint32(1, 1 + length.length + data.length);
   out[5] = 10;
-  let o = 6;
-  v = n;
-  while (v >= 128) { out[o++] = (v & 127) | 128; v >>>= 7; }
-  out[o++] = v;
-  out.set(data, o);
+  out.set(length, 6);
+  out.set(data, 6 + length.length);
   return out;
 };
+
+const encodeTrailer = (code) => {
+  const text = encoder.encode(`grpc-status:${code}\r\n`);
+  return Uint8Array.of(0x80, 0, 0, 0, text.length, ...text);
+};
+
+function* decodeMessage(msg) {
+  for (let i = 0; i < msg.length; ) {
+    if (msg[i++] !== 10) throw new Error('bad message');
+    let n = 0, shift = 0, b;
+    do { b = msg[i++]; n |= (b & 127) << shift; shift += 7; } while (b & 128 && shift < 28);
+    if (b & 128 || i + n > msg.length) throw new Error('bad message');
+    if (n) yield msg.subarray(i, i + n);
+    i += n;
+  }
+}
 
 const parseHeader = (d) => {
   if (d.length < 22 || d[0] !== 0) return null;
@@ -63,7 +79,7 @@ const parseHeader = (d) => {
     if (p + 16 > d.length) return null;
     const g = [];
     for (let i = 0; i < 16; i += 2) g.push(((d[p + i] << 8) | d[p + i + 1]).toString(16));
-    host = g.join(':');
+    host = `[${g.join(':')}]`;
     p += 16;
   } else return null;
   return { version: d[0], cmd, port, host, offset: p };
@@ -71,34 +87,30 @@ const parseHeader = (d) => {
 
 const resolveIPv4 = async (host) => {
   if (/^\d+(\.\d+){3}$/.test(host) || host.includes(':')) return [host];
-  const ac = new AbortController();
-  const t = setTimeout(() => ac.abort(), 2000);
   try {
     const r = await fetch(`https://1.1.1.1/dns-query?name=${encodeURIComponent(host)}&type=A`, {
       headers: { accept: 'application/dns-json' },
-      signal: ac.signal,
+      signal: AbortSignal.timeout(2000),
     });
     const ips = ((await r.json()).Answer || []).filter((a) => a.type === 1).map((a) => a.data);
-    return ips.length ? [...new Set(ips), host] : [host];
+    return [...new Set([...ips, host])];
   } catch {
     return [host];
-  } finally {
-    clearTimeout(t);
   }
 };
 
 const open = async (hostname, port) => {
   const socket = connect({ hostname, port });
-  socket.opened.catch(() => {});
+  socket.closed.catch(() => {});
   let timer;
   try {
     await Promise.race([
       socket.opened,
-      new Promise((_, rej) => { timer = setTimeout(rej, CONNECT_TIMEOUT_MS, new Error('timeout')); }),
+      new Promise((_, reject) => { timer = setTimeout(reject, CONNECT_TIMEOUT_MS, new Error('timeout')); }),
     ]);
     return socket;
   } catch (err) {
-    try { socket.close(); } catch {}
+    socket.close().catch(() => {});
     throw err;
   } finally {
     clearTimeout(timer);
@@ -107,69 +119,95 @@ const open = async (hostname, port) => {
 
 const dialFallback = async (port, fb) => {
   if (!fb.list) {
-    const [h, p] = TARGET_HOST.includes(':') && !TARGET_HOST.includes('[')
-      ? TARGET_HOST.split(':') : [TARGET_HOST, 0];
-    const targetPort = Number(p) || TARGET_PORT || port;
-    fb.list = (await resolveIPv4(h.trim())).slice(0, 5).map((host) => ({ host, port: targetPort }));
+    const [, host = TARGET_HOST, customPort] = TARGET_HOST.match(/^(\[.+\]|[^:]+)(?::(\d+))?$/) || [];
+    const targetPort = Number(customPort) || TARGET_PORT || port;
+    fb.list = (await resolveIPv4(host.trim())).slice(0, 5).map((h) => ({ host: h, port: targetPort }));
   }
   while (fb.i < fb.list.length) {
-    const t = fb.list[fb.i++];
-    try { return await open(t.host, t.port); } catch {}
+    const { host, port: p } = fb.list[fb.i++];
+    try { return await open(host, p); } catch {}
   }
   throw new Error('fallback failed');
 };
 
-const tunnel = async (request, writable) => {
+const tunnel = async (request, writable, isWeb) => {
   const out = writable.getWriter();
   const reader = request.body.getReader();
-  const stop = () => reader.cancel().catch(() => {});
   const fb = { list: null, i: 0 };
-  let socket, sink, downlink, firstPayload;
-  let buf = new Uint8Array(0);
+  let socket, writer, downlink, closed = false;
+  let replay = [], replaySize = 0;
+  let queue = Promise.resolve();
+
+  const shutdown = async (code = 0) => {
+    if (closed) return;
+    closed = true;
+    socket?.close().catch(() => {});
+    try {
+      if (isWeb) await out.write(encodeTrailer(code));
+      await out.close();
+    } catch {}
+    reader.cancel().catch(() => {});
+  };
+  const fail = () => shutdown(13);
+  const enqueue = (task) => (queue = queue.then(task).catch(fail));
+
+  const write = (chunk) => writer.write(chunk).catch(() => {});
+
+  const send = async (chunk) => {
+    if (replay) {
+      replay.push(chunk);
+      replaySize += chunk.length;
+      if (replaySize > MAX_REPLAY) replay = null;
+    }
+    await write(chunk);
+  };
 
   const pipeDown = async (version, port) => {
-    let head = new Uint8Array([version, 0]);
-    try {
-      for (;;) {
-        let gotData = false;
-        const r = socket.readable.getReader();
-        try {
-          for (;;) {
-            const { done, value } = await r.read();
-            if (done) break;
-            if (value?.length) {
-              gotData = true;
-              firstPayload = null;
-              await out.write(encodeFrame(head ? concat(head, value) : value));
-              head = null;
-            }
-          }
-        } catch {} finally {
-          try { r.releaseLock(); } catch {}
-          try { socket.close(); } catch {}
+    let head = Uint8Array.of(version, 0);
+    for (;;) {
+      let gotData = false;
+      try {
+        for await (const chunk of socket.readable) {
+          gotData = true;
+          replay = null;
+          await out.write(encodeFrame(head ? concat(head, chunk) : chunk));
+          head = null;
         }
-        if (gotData || !TARGET_HOST || !firstPayload) break;
-        try {
-          socket = await dialFallback(port, fb);
-          try { sink.abort().catch(() => {}); sink.releaseLock(); } catch {}
-          sink = socket.writable.getWriter();
-          if (firstPayload.length) await sink.write(firstPayload);
-        } catch {
-          break;
-        }
-      }
-      if (head) await out.write(encodeFrame(head));
-      await out.close();
-    } catch (e) {
-      try { await out.abort(e); } catch {}
-    } finally {
-      try { socket?.close(); } catch {}
-      stop();
+      } catch {}
+      if (gotData || closed || !replay || !TARGET_HOST) break;
+      socket.close().catch(() => {});
+      let retried = false;
+      await enqueue(async () => {
+        if (closed || !replay) return;
+        socket = await dialFallback(port, fb);
+        if (closed) return socket.close();
+        writer = socket.writable.getWriter();
+        for (const chunk of replay) await write(chunk);
+        retried = true;
+      });
+      if (!retried) break;
     }
+    await shutdown();
+  };
+
+  const start = async (data) => {
+    const h = parseHeader(data);
+    if (!h || h.cmd !== 1) throw new Error('bad request');
+    try {
+      socket = await open(h.host, h.port);
+    } catch (err) {
+      if (!TARGET_HOST) throw err;
+      socket = await dialFallback(h.port, fb);
+    }
+    if (closed) return socket.close();
+    writer = socket.writable.getWriter();
+    if (h.offset < data.length) await send(data.subarray(h.offset));
+    downlink = pipeDown(h.version, h.port).catch(fail);
   };
 
   try {
-    for (;;) {
+    let buf = new Uint8Array(0);
+    while (!closed) {
       const { done, value } = await reader.read();
       if (done) break;
       buf = buf.length ? concat(buf, value) : value;
@@ -179,61 +217,39 @@ const tunnel = async (request, writable) => {
         const len = new DataView(buf.buffer, buf.byteOffset + off + 1, 4).getUint32(0);
         if (len > MAX_FRAME) throw new Error('frame too large');
         if (buf.length - off < 5 + len) break;
-        const msg = buf.subarray(off + 5, off + 5 + len);
-        off += 5 + len;
-        for (let i = 0; i < msg.length; ) {
-          if (msg[i++] !== 10) throw new Error('bad message');
-          let n = 0, s = 0, b;
-          do { b = msg[i++]; n |= (b & 127) << s; s += 7; } while (b & 128 && s < 28);
-          if (b & 128 || i + n > msg.length) throw new Error('bad message');
-          const data = msg.subarray(i, i + n);
-          i += n;
-          if (!sink) {
-            const h = parseHeader(data);
-            if (!h || h.cmd !== 1) throw new Error('bad request');
-            try {
-              socket = await open(h.host, h.port);
-            } catch (err) {
-              if (!TARGET_HOST) throw err;
-              socket = await dialFallback(h.port, fb);
-            }
-            sink = socket.writable.getWriter();
-            firstPayload = h.offset < data.length ? data.subarray(h.offset) : new Uint8Array(0);
-            if (firstPayload.length) await sink.write(firstPayload);
-            downlink = pipeDown(h.version, h.port);
-          } else if (n) {
-            await sink.write(data);
-          }
+        for (const data of decodeMessage(buf.subarray(off + 5, off + 5 + len))) {
+          await enqueue(() => {
+            if (closed) return;
+            return writer ? send(data) : start(data);
+          });
         }
+        off += 5 + len;
       }
-      buf = off < buf.length ? buf.slice(off) : new Uint8Array(0);
+      buf = buf.slice(off);
     }
-    if (sink) {
-      try { await sink.close(); } catch {}
+    if (downlink) {
+      await writer.close().catch(() => {});
       await downlink;
     } else {
-      await out.close();
+      await shutdown();
     }
   } catch {
-    try { socket?.close(); } catch {}
-    try { await out.abort(); } catch {}
+    await fail();
   }
 };
 
 export default {
   fetch(request, env, ctx) {
-    const url = new URL(request.url);
-    if (request.method === 'GET' && url.pathname === '/') {
-      return new Response(NGINX_HTML, {
-        headers: { 'content-type': 'text/html; charset=utf-8' },
-      });
+    const { pathname } = new URL(request.url);
+    if (request.method === 'GET' && pathname === '/') {
+      return new Response(NGINX_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     }
-    const ct = request.headers.get('content-type') || '';
-    if (request.method !== 'POST' || !request.body || !ct.startsWith('application/grpc') || !PATHS.has(url.pathname)) {
+    const type = request.headers.get('content-type') || '';
+    if (request.method !== 'POST' || !request.body || !type.startsWith('application/grpc') || !PATHS.has(pathname)) {
       return new Response(null, { status: 404 });
     }
     const { readable, writable } = new TransformStream();
-    ctx.waitUntil(tunnel(request, writable));
-    return new Response(readable, { headers: { 'content-type': 'application/grpc', 'cache-control': 'no-store' } });
+    ctx.waitUntil(tunnel(request, writable, type.startsWith('application/grpc-web')));
+    return new Response(readable, { headers: { 'content-type': type, 'cache-control': 'no-store' } });
   },
 };
