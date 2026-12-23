@@ -37,8 +37,10 @@ document.getElementById('copy').onclick = async () => {
     await navigator.clipboard.writeText(link.value);
     status.textContent = 'کپی شد';
   } catch {
+    link.focus();
     link.select();
-    status.textContent = 'متن را دستی کپی کنید';
+    link.setSelectionRange(0, link.value.length);
+    status.textContent = document.execCommand('copy') ? 'کپی شد' : 'متن انتخاب شد؛ دستی کپی کنید';
   }
 };
 </script></body></html>`;
