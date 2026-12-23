@@ -2,10 +2,18 @@ import { connect } from 'cloudflare:sockets';
 
 const UUID = '00000000-0000-4000-8000-000000000000';
 const SERVICE_NAME = 'grpc';
-const TARGET_HOST = 'proxyip.fxxk.dedyn.io';
-const TARGET_PORT = 0;
+const PROXY_IPS = [
+  '103.83.86.112:8443',
+  '107.189.2.206:8443',
+  '159.60.146.81:443',
+  '159.60.146.82:443',
+  '185.65.151.81:443',
+  '178.20.208.255:8443',
+  '111.88.227.71:2053',
+  'proxyip.fxxk.dedyn.io',
+];
 const NAT64_PREFIXES = ['2a00:1098:2b::', '2a01:4f8:c2c:123f:64::', '2a01:4f9:c010:3f02:64::'];
-const CONNECT_TIMEOUT_MS = 5000;
+const CONNECT_TIMEOUT_MS = 3000;
 const MAX_REPLAY = 1 << 16;
 const MAX_FRAME = 1 << 20;
 const READ_SIZE = 1 << 16;
@@ -157,21 +165,27 @@ const toNat64 = (prefix, ip) => {
 
 const ROUTES = [
   open,
-  ...(TARGET_HOST ? [(host, port) => open(TARGET_HOST, TARGET_PORT || port)] : []),
+  ...PROXY_IPS.map((address) => {
+    const [ip, port] = address.split(':');
+    return () => open(ip, Number(port));
+  }),
   ...NAT64_PREFIXES.map((prefix) => async (host, port) => open(toNat64(prefix, await resolveIPv4(host)), port)),
 ];
+
+const goodRoutes = new Map();
 
 const tunnel = async (request, writable, isWeb) => {
   const out = writable.getWriter();
   const reader = request.body.getReader();
-  let socket, writer, downlink, closed = false, ended = false, route = 0;
+  let socket, writer, downlink, closed = false, ended = false, first = 0, route = 0, tries = 0;
   let replay = [], replaySize = 0;
   let queue = Promise.resolve();
 
   const dial = async (host, port) => {
-    while (!closed && route < ROUTES.length) {
+    while (!closed && tries < ROUTES.length) {
+      route = (first + tries++) % ROUTES.length;
       try {
-        return await ROUTES[route++](host, port);
+        return await ROUTES[route](host, port);
       } catch {}
     }
     throw new Error('no route');
@@ -211,6 +225,10 @@ const tunnel = async (request, writable, isWeb) => {
         for (;;) {
           const { done, value } = await source.read(view);
           if (done) break;
+          if (!gotData) {
+            if (goodRoutes.size >= 1000) goodRoutes.clear();
+            goodRoutes.set(`${host}:${port}`, route);
+          }
           gotData = true;
           replay = null;
           await out.write(encodeFrame(value, pad));
@@ -218,7 +236,7 @@ const tunnel = async (request, writable, isWeb) => {
           view = new Uint8Array(value.buffer);
         }
       } catch {}
-      if (gotData || closed || !replay || route >= ROUTES.length) break;
+      if (gotData || closed || !replay || tries >= ROUTES.length) break;
       socket.close().catch(() => {});
       let retried = false;
       await enqueue(async () => {
@@ -238,6 +256,7 @@ const tunnel = async (request, writable, isWeb) => {
   const start = async (data) => {
     const h = parseHeader(data);
     if (!h || h.cmd !== 1) throw new Error('bad request');
+    first = goodRoutes.get(`${h.host}:${h.port}`) ?? 0;
     socket = await dial(h.host, h.port);
     if (closed) return socket.close();
     writer = socket.writable.getWriter();
