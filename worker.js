@@ -4,6 +4,7 @@ const UUID = '00000000-0000-4000-8000-000000000000';
 const SERVICE_NAME = 'grpc';
 const TARGET_HOST = 'proxyip.fxxk.dedyn.io';
 const TARGET_PORT = 0;
+const NAT64_PREFIXES = ['2a00:1098:2b::', '2a01:4f8:c2c:123f:64::', '2a01:4f9:c010:3f02:64::'];
 const CONNECT_TIMEOUT_MS = 5000;
 const MAX_REPLAY = 1 << 16;
 const MAX_FRAME = 1 << 20;
@@ -135,17 +136,45 @@ const open = async (hostname, port) => {
   }
 };
 
+const resolveIPv4 = async (host) => {
+  if (/^(\d{1,3}\.){3}\d{1,3}$/.test(host)) return host;
+  if (host.startsWith('[')) throw new Error('ipv6 target');
+  const res = await fetch(`https://cloudflare-dns.com/dns-query?name=${encodeURIComponent(host)}&type=A`, {
+    headers: { accept: 'application/dns-json' },
+    signal: AbortSignal.timeout(CONNECT_TIMEOUT_MS),
+    cf: { cacheEverything: true, cacheTtl: 300 },
+  });
+  if (!res.ok) throw new Error('dns failed');
+  const ip = (await res.json()).Answer?.find((a) => a.type === 1)?.data;
+  if (!ip) throw new Error('no A record');
+  return ip;
+};
+
+const toNat64 = (prefix, ip) => {
+  const hex = ip.split('.').map((n) => Number(n).toString(16).padStart(2, '0')).join('');
+  return `[${prefix}${hex.slice(0, 4)}:${hex.slice(4)}]`;
+};
+
+const ROUTES = [
+  open,
+  ...(TARGET_HOST ? [(host, port) => open(TARGET_HOST, TARGET_PORT || port)] : []),
+  ...NAT64_PREFIXES.map((prefix) => async (host, port) => open(toNat64(prefix, await resolveIPv4(host)), port)),
+];
+
 const tunnel = async (request, writable, isWeb) => {
   const out = writable.getWriter();
   const reader = request.body.getReader();
-  let socket, writer, downlink, closed = false, fallbackUsed = false;
+  let socket, writer, downlink, closed = false, ended = false, route = 0;
   let replay = [], replaySize = 0;
   let queue = Promise.resolve();
 
-  const dialFallback = (port) => {
-    if (fallbackUsed) throw new Error('fallback failed');
-    fallbackUsed = true;
-    return open(TARGET_HOST, TARGET_PORT || port);
+  const dial = async (host, port) => {
+    while (!closed && route < ROUTES.length) {
+      try {
+        return await ROUTES[route++](host, port);
+      } catch {}
+    }
+    throw new Error('no route');
   };
 
   const shutdown = async (code = 0) => {
@@ -172,10 +201,10 @@ const tunnel = async (request, writable, isWeb) => {
     return write(chunk);
   };
 
-  const pipeDown = async (port) => {
+  const pipeDown = async (host, port) => {
     let pad = 2;
-    let view = new Uint8Array(READ_SIZE);
     for (;;) {
+      let view = new Uint8Array(READ_SIZE);
       let gotData = false;
       try {
         const source = socket.readable.getReader({ mode: 'byob' });
@@ -189,19 +218,19 @@ const tunnel = async (request, writable, isWeb) => {
           view = new Uint8Array(value.buffer);
         }
       } catch {}
-      if (gotData || closed || !replay || !TARGET_HOST) break;
+      if (gotData || closed || !replay || route >= ROUTES.length) break;
       socket.close().catch(() => {});
       let retried = false;
       await enqueue(async () => {
         if (closed || !replay) return;
-        socket = await dialFallback(port);
+        socket = await dial(host, port);
         if (closed) return socket.close();
         writer = socket.writable.getWriter();
         for (const chunk of replay) await write(chunk);
+        if (ended) await writer.close().catch(() => {});
         retried = true;
       });
       if (!retried) break;
-      view = new Uint8Array(READ_SIZE);
     }
     await shutdown();
   };
@@ -209,16 +238,11 @@ const tunnel = async (request, writable, isWeb) => {
   const start = async (data) => {
     const h = parseHeader(data);
     if (!h || h.cmd !== 1) throw new Error('bad request');
-    try {
-      socket = await open(h.host, h.port);
-    } catch (err) {
-      if (!TARGET_HOST) throw err;
-      socket = await dialFallback(h.port);
-    }
+    socket = await dial(h.host, h.port);
     if (closed) return socket.close();
     writer = socket.writable.getWriter();
     if (h.offset < data.length) await send(data.subarray(h.offset));
-    downlink = pipeDown(h.port).catch(fail);
+    downlink = pipeDown(h.host, h.port).catch(fail);
   };
 
   const forward = (data) => {
@@ -258,6 +282,7 @@ const tunnel = async (request, writable, isWeb) => {
       if (size) parts.push(buf.subarray(off));
     }
     if (downlink) {
+      ended = true;
       await writer.close().catch(() => {});
       await downlink;
     } else {
