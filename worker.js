@@ -37,10 +37,8 @@ document.getElementById('copy').onclick = async () => {
     await navigator.clipboard.writeText(link.value);
     status.textContent = 'کپی شد';
   } catch {
-    link.focus();
     link.select();
-    link.setSelectionRange(0, link.value.length);
-    status.textContent = document.execCommand('copy') ? 'کپی شد' : 'متن انتخاب شد؛ دستی کپی کنید';
+    status.textContent = 'متن را دستی کپی کنید';
   }
 };
 </script></body></html>`;
@@ -88,8 +86,7 @@ function* decodeMessage(msg) {
 }
 
 const parseHeader = (d) => {
-  if (d.length < 22 || d[0] !== 0) return null;
-  for (let i = 0; i < 16; i++) if (d[1 + i] !== USER_ID[i]) return null;
+  if (d.length < 22 || d[0] !== 0 || !USER_ID.every((b, i) => d[i + 1] === b)) return null;
   let p = 18 + d[17];
   if (p + 4 > d.length) return null;
   const cmd = d[p], port = (d[p + 1] << 8) | d[p + 2], type = d[p + 3];
@@ -111,21 +108,7 @@ const parseHeader = (d) => {
     host = `[${g.join(':')}]`;
     p += 16;
   } else return null;
-  return { version: d[0], cmd, port, host, offset: p };
-};
-
-const resolveIPv4 = async (host) => {
-  if (/^\d+(\.\d+){3}$/.test(host) || host.includes(':')) return [host];
-  try {
-    const r = await fetch(`https://1.1.1.1/dns-query?name=${encodeURIComponent(host)}&type=A`, {
-      headers: { accept: 'application/dns-json' },
-      signal: AbortSignal.timeout(2000),
-    });
-    const ips = ((await r.json()).Answer || []).filter((a) => a.type === 1).map((a) => a.data);
-    return [...new Set([...ips, host])];
-  } catch {
-    return [host];
-  }
+  return { cmd, port, host, offset: p };
 };
 
 const open = async (hostname, port) => {
@@ -146,26 +129,18 @@ const open = async (hostname, port) => {
   }
 };
 
-const dialFallback = async (port, fb) => {
-  if (!fb.list) {
-    const [, host = TARGET_HOST, customPort] = TARGET_HOST.match(/^(\[.+\]|[^:]+)(?::(\d+))?$/) || [];
-    const targetPort = Number(customPort) || TARGET_PORT || port;
-    fb.list = (await resolveIPv4(host.trim())).slice(0, 5).map((h) => ({ host: h, port: targetPort }));
-  }
-  while (fb.i < fb.list.length) {
-    const { host, port: p } = fb.list[fb.i++];
-    try { return await open(host, p); } catch {}
-  }
-  throw new Error('fallback failed');
-};
-
 const tunnel = async (request, writable, isWeb) => {
   const out = writable.getWriter();
   const reader = request.body.getReader();
-  const fb = { list: null, i: 0 };
-  let socket, writer, downlink, closed = false;
+  let socket, writer, downlink, closed = false, fallbackUsed = false;
   let replay = [], replaySize = 0;
   let queue = Promise.resolve();
+
+  const dialFallback = (port) => {
+    if (fallbackUsed) throw new Error('fallback failed');
+    fallbackUsed = true;
+    return open(TARGET_HOST, TARGET_PORT || port);
+  };
 
   const shutdown = async (code = 0) => {
     if (closed) return;
@@ -191,8 +166,8 @@ const tunnel = async (request, writable, isWeb) => {
     await write(chunk);
   };
 
-  const pipeDown = async (version, port) => {
-    let head = Uint8Array.of(version, 0);
+  const pipeDown = async (port) => {
+    let head = Uint8Array.of(0, 0);
     for (;;) {
       let gotData = false;
       try {
@@ -208,7 +183,7 @@ const tunnel = async (request, writable, isWeb) => {
       let retried = false;
       await enqueue(async () => {
         if (closed || !replay) return;
-        socket = await dialFallback(port, fb);
+        socket = await dialFallback(port);
         if (closed) return socket.close();
         writer = socket.writable.getWriter();
         for (const chunk of replay) await write(chunk);
@@ -226,12 +201,12 @@ const tunnel = async (request, writable, isWeb) => {
       socket = await open(h.host, h.port);
     } catch (err) {
       if (!TARGET_HOST) throw err;
-      socket = await dialFallback(h.port, fb);
+      socket = await dialFallback(h.port);
     }
     if (closed) return socket.close();
     writer = socket.writable.getWriter();
     if (h.offset < data.length) await send(data.subarray(h.offset));
-    downlink = pipeDown(h.version, h.port).catch(fail);
+    downlink = pipeDown(h.port).catch(fail);
   };
 
   try {
@@ -254,7 +229,7 @@ const tunnel = async (request, writable, isWeb) => {
         }
         off += 5 + len;
       }
-      buf = buf.slice(off);
+      buf = buf.subarray(off);
     }
     if (downlink) {
       await writer.close().catch(() => {});
@@ -273,7 +248,7 @@ export default {
     if (request.method === 'GET' && pathname === '/') {
       return new Response(NGINX_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
     }
-    if (request.method === 'GET' && pathname === '/conf') {
+    if (request.method === 'GET' && pathname === `/${UUID}`) {
       return new Response(confPage(hostname), {
         headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
       });
