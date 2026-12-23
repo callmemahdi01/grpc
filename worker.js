@@ -17,6 +17,33 @@ const NGINX_HTML = `<!DOCTYPE html>
 Commercial support is available at <a href="http://nginx.com/">nginx.com</a>.</p>
 <p><em>Thank you for using nginx.</em></p></body></html>`;
 
+const confPage = (host) => {
+  const query = new URLSearchParams({
+    encryption: 'none', security: 'tls', sni: host, fp: 'chrome', alpn: 'h2',
+    type: 'grpc', serviceName: SERVICE_NAME, mode: 'gun', authority: host,
+  });
+  const link = `vless://${UUID}@${host}:443?${query}#${host}`.replace(/&/g, '&amp;');
+  return `<!DOCTYPE html>
+<html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>کانفیگ</title>
+<style>:root{color-scheme:light dark}body{max-width:35em;margin:2em auto;padding:0 1em;font-family:Tahoma,sans-serif}textarea{box-sizing:border-box;width:100%;direction:ltr}button{padding:.6em 1.5em;font:inherit}</style>
+</head><body><h1>کانفیگ VLESS gRPC</h1>
+<textarea id="link" rows="7" readonly aria-label="کانفیگ">${link}</textarea>
+<button id="copy" type="button">کپی کانفیگ</button> <span id="status" role="status"></span>
+<script>
+document.getElementById('copy').onclick = async () => {
+  const link = document.getElementById('link');
+  const status = document.getElementById('status');
+  try {
+    await navigator.clipboard.writeText(link.value);
+    status.textContent = 'کپی شد';
+  } catch {
+    link.select();
+    status.textContent = 'متن را دستی کپی کنید';
+  }
+};
+</script></body></html>`;
+};
+
 const USER_ID = Uint8Array.from(UUID.replace(/-/g, '').match(/../g), (h) => parseInt(h, 16));
 const PATHS = new Set([`/${SERVICE_NAME}/Tun`, `/${SERVICE_NAME}/TunMulti`]);
 const decoder = new TextDecoder();
@@ -240,9 +267,14 @@ const tunnel = async (request, writable, isWeb) => {
 
 export default {
   fetch(request, env, ctx) {
-    const { pathname } = new URL(request.url);
+    const { pathname, hostname } = new URL(request.url);
     if (request.method === 'GET' && pathname === '/') {
       return new Response(NGINX_HTML, { headers: { 'content-type': 'text/html; charset=utf-8' } });
+    }
+    if (request.method === 'GET' && pathname === '/conf') {
+      return new Response(confPage(hostname), {
+        headers: { 'content-type': 'text/html; charset=utf-8', 'cache-control': 'no-store' },
+      });
     }
     const type = request.headers.get('content-type') || '';
     if (request.method !== 'POST' || !request.body || !type.startsWith('application/grpc') || !PATHS.has(pathname)) {
